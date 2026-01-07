@@ -1,0 +1,27 @@
+# rustfmt.toml
+edition = "2021"          # 或你项目实际使用的 edition
+max_width = 100
+hard_tabs = false
+tab_spaces = 4
+newline_style = "Unix"
+
+# 导入相关（稳定）
+reorder_imports = true
+# 将不稳定项替换为稳定等价：按模块分组（Module），不使用 Crate 粒度
+imports_granularity = "Module"
+# 关闭不稳定分组策略
+group_imports = "Preserve"  # 或移除该行使用默认
+
+# 注释相关（稳定）
+# wrap_comments = true            # 不稳定：注释自动换行（移除或注释）
+# format_code_in_doc_comments = true  # 不稳定：格式化文档注释中的代码块（移除或注释）
+normalize_comments = true
+normalize_doc_attributes = true
+
+# 函数与代码块（稳定）
+fn_single_line = false         # 不稳定：保持默认（false）
+where_single_line = false
+match_block_trailing_comma = true
+
+# 逗号与换行（稳定）
+trailing_comma = "Vertical"   # 注意：Vertical 在稳定版通常可用，若仍报错请改为 "Horizontal"

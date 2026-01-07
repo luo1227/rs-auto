@@ -1,0 +1,15 @@
+{
+    "model_list": [
+        {
+            "aname": "qwen-vl",
+            "model_name": "modelscope/Qwen/Qwen3-VL-235B-A22B-Instruct"
+        }
+    ],
+    "api_key_list": [
+        {
+            "aname": "ms-key",
+            "api_key": "ms-09010482-1273-4d85-9d8c-4fad1d5102a7",
+            "base_url": "https://api-inference.modelscope.cn"
+        }
+    ]
+}

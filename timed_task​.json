@@ -1,0 +1,27 @@
+[
+    {
+        "type": "duration",
+        "datatime": "2025-12-21 13:30:20",
+        "after": 5,
+        "click_item": [
+            { "x": 100, "y": 200, "after": 5, "before": 5 },
+            { "x": 300, "y": 400, "after": 5, "before": 5 },
+            { "x": 500, "y": 600, "after": 5, "before": 5 },
+            { "x": 700, "y": 800, "after": 5, "before": 5 }
+        ],
+        "before": 5,
+        "count": 1,
+        "time": 10000
+    },
+    {
+        "type": "count",
+        "datatime": "2025-12-21 13:30:20",
+        "after": 5,
+        "click_item": [
+            { "x": 100, "y": 200, "after": 5, "before": 5 }
+        ],
+        "before": 5,
+        "count": 10,
+        "time": null
+    }
+]

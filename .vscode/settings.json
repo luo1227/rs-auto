@@ -1,0 +1,8 @@
+{
+    "editor.fontFamily": "'Google Sans Mono', Consolas, 'Courier New', monospace",
+    "workbench.tree.renderIndentGuides": "always",
+    "editor.guides.highlightActiveIndentation": true,
+    "editor.guides.highlightActiveBracketPair": true,
+    "editor.fontSize": 16,
+    "editor.formatOnSave": true
+}

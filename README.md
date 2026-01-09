@@ -1,6 +1,32 @@
-# auto-rs
+# luo-utils
 
-一个基于Rust的Windows自动化工具，支持鼠标键盘操作、窗口捕获、定时任务等功能。
+一个基于Rust的Windows自动化工具库，支持鼠标键盘操作、窗口捕获、定时任务、AI推理等功能。
+
+## 作为库使用
+
+将 `luo-utils` 添加到你的 `Cargo.toml`：
+
+```toml
+[dependencies]
+luo-utils = "0.1.0"
+```
+
+然后在代码中使用：
+
+```rust
+use luo_utils::utils::{move_mouse, click_mouse, take_screenshot};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 移动鼠标并点击
+    move_mouse(100, 200)?;
+    click_mouse()?;
+
+    // 截图
+    take_screenshot(None, luo_utils::utils::CaptureFormat::Png, Some("screenshot.png".to_string()))?;
+
+    Ok(())
+}
+```
 
 ## 功能特性
 
@@ -13,30 +39,44 @@
 
 ## 安装
 
-确保你已安装[Rust](https://rustup.rs/)，然后克隆并构建项目：
+### 作为库使用
 
 ```bash
-git clone https://github.com/luo1227/rs-auto.git
-cd rs-auto
-cargo build --release
+cargo add luo-utils
+```
+
+### 作为命令行工具使用
+
+确保你已安装[Rust](https://rustup.rs/)，然后：
+
+```bash
+cargo install luo-utils --features cli
+```
+
+或者从源码构建：
+
+```bash
+git clone <repository-url>
+cd luo-utils
+cargo build --release --features cli
 ```
 
 ## 使用方法
 
-### 基本命令
+### 作为命令行工具
 
 ```bash
 # 移动鼠标到指定坐标
-cargo run -- move <x> <y>
+luo-utils move <x> <y>
 
 # 在指定坐标点击鼠标
-cargo run -- click <x> <y>
+luo-utils click <x> <y>
 
 # 截取屏幕指定区域
-cargo run -- capture <x> <y> <width> <height>
+luo-utils screenshot <left,top,right,bottom>
 
 # 执行定时任务
-cargo run -- timed-task <config_file.json>
+luo-utils timedtask <config_file.json>
 ```
 
 ### 定时任务配置

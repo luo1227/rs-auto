@@ -14,15 +14,28 @@ luo-utils = "0.1.0"
 然后在代码中使用：
 
 ```rust
-use luo_utils::utils::{move_mouse, click_mouse, take_screenshot};
+use luo_utils::{
+    mouse::{move_mouse, click_mouse},
+    capture::{create_dxgi_capture, capture_fullscreen, capture_region, capture_fullscreen_and_save}
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 移动鼠标并点击
     move_mouse(100, 200)?;
     click_mouse()?;
 
-    // 截图
-    take_screenshot(None, luo_utils::utils::CaptureFormat::Png, Some("screenshot.png".to_string()))?;
+    // 方法1：快速捕获（每次都创建新实例）
+    let result = capture_fullscreen()?;
+    println!("捕获到 {}x{} 的图像", result.width, result.height);
+
+    // 方法2：创建可复用的捕获器实例（推荐用于频繁捕获）
+    let mut capturer = create_dxgi_capture()?;
+    let result = capturer.capture_fullscreen(false, 1000)?;
+    let result = capturer.capture_region(100, 100, 800, 600, true, 1000)?;
+    println!("区域截图已保存");
+
+    // 快捷方法
+    capture_fullscreen_and_save()?;
 
     Ok(())
 }
@@ -32,7 +45,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - 🖱️ 鼠标控制（移动、点击、拖拽）
 - ⌨️ 键盘模拟输入
-- 🖼️ 窗口截图和捕获
+- 🖼️ 窗口截图和捕获（支持 Graphics Capture API 和 DXGI）
+- 🖼️ 全屏和区域屏幕捕获（基于 DXGI，性能更佳）
 - ⏰ 定时任务执行
 - 🤖 AI辅助功能集成
 - 📊 DPI感知和适配
@@ -101,6 +115,79 @@ luo-utils timedtask <config_file.json>
     }
   ]
 }
+```
+
+## 屏幕捕获功能
+
+库提供了两种屏幕捕获方式：
+
+### DXGI 屏幕捕获（推荐，性能更佳）
+
+基于 Windows DXGI (DirectX Graphics Infrastructure) 的高效捕获，支持全屏和区域捕获：
+
+#### 快速使用（每次捕获都创建新实例）
+
+```rust
+use luo_utils::capture::*;
+
+// 全屏捕获
+let result = capture_fullscreen()?;
+println!("尺寸: {}x{}", result.width, result.height);
+
+// 区域捕获
+let result = capture_region(0, 0, 800, 600)?;
+
+// 自动保存到文件
+capture_fullscreen_and_save()?; // 保存为 dxgi_fullscreen.png
+capture_region_and_save(100, 100, 400, 300)?; // 保存为 dxgi_region.png
+```
+
+#### 实例化使用（推荐用于频繁捕获）
+
+```rust
+use luo_utils::capture::*;
+
+// 创建可复用的捕获器实例（执行耗时的初始化操作）
+let mut capturer = create_dxgi_capture()?;
+
+// 现在可以快速重复调用捕获方法
+for _ in 0..10 {
+    let result = capturer.capture_fullscreen(false, 1000)?;
+    println!("捕获成功! 耗时: {:.2}ms", result.capture_time_ms);
+}
+
+// 区域捕获
+let result = capturer.capture_region(100, 100, 800, 600, true, 1000)?;
+```
+
+#### 高级用法（指定显示器）
+
+```rust
+use luo_utils::capture::*;
+use windows_capture::monitor::Monitor;
+
+// 获取所有显示器
+let monitors = Monitor::enumerate()?;
+
+// 使用第二个显示器
+if monitors.len() > 1 {
+    let capturer = create_dxgi_capture_with_monitor(monitors[1].clone())?;
+    // 使用 capturer 进行捕获...
+}
+```
+
+### 窗口捕获
+
+基于 Windows Graphics Capture API 的窗口特定捕获：
+
+```rust
+use luo_utils::capture::*;
+
+// 创建窗口捕获器
+let capturer = create_window_capture(hwnd)?;
+
+// 捕获窗口
+let result = capturer.capture_frame(false)?;
 ```
 
 ## 项目结构

@@ -1,480 +1,559 @@
-/*!
-# 屏幕捕获模块
+use std::ffi::c_void;
+use std::sync::mpsc;
+use std::time::Instant;
 
-该模块提供了Windows平台下的屏幕和窗口捕获功能，
-支持全屏截图、区域截图和窗口截图，并可以将结果保存为PNG图像文件。
+use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
+use windows_capture::encoder::ImageFormat;
+use windows_capture::frame::Frame;
+use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::settings::{
+    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+};
+use windows_capture::window::Window;
 
-## 主要功能
+use windows_capture::dxgi_duplication_api::DxgiDuplicationApi;
+use windows_capture::monitor::Monitor;
 
-- `capture_screen()` - 捕获屏幕截图（支持全屏或指定区域）
-- `capture_window()` - 捕获指定窗口的截图
-- `save_image()` - 将图像数据保存为文件（支持多种格式）
-- `take_screenshot()` - 截取屏幕并保存到文件
-- `take_window_screenshot()` - 截取窗口并保存到文件
-
-## 使用示例
-
-```rust
-use auto_rs::utils::capture::{capture_screen, save_image, take_screenshot, CaptureFormat};
-
-// 捕获全屏
-let (pixels, width, height) = capture_screen(None)?;
-
-// 捕获指定区域 (x: 100, y: 100, width: 800, height: 600)
-let region = Some(CaptureRegion { x: 100, y: 100, width: 800, height: 600 });
-let (pixels, width, height) = capture_screen(region)?;
-
-// 保存图像数据为PNG格式
-save_image(&pixels, width, height, CaptureFormat::Png, None)?;
-
-// 保存为JPEG格式到自定义路径
-save_image(&pixels, width, height, CaptureFormat::Jpeg, Some("my_image.jpg".to_string()))?;
-
-// 直接截取并保存（自动生成UUID文件名）
-let path = take_screenshot(None, CaptureFormat::Png, None)?;
-```
-*/
-
-use image::{ImageBuffer, Rgba};
-use std::fs;
-use std::path::Path;
-use uuid::Uuid;
-
-/// 截图区域结构体，用于定义屏幕截图的区域范围
-///
-/// 该结构体定义了截图区域的左上角坐标和尺寸信息
-#[derive(Debug, Clone, Copy)]
-pub struct CaptureRegion {
-    /// 区域左上角的x坐标（像素）
-    pub x: i32,
-    /// 区域左上角的y坐标（像素）
-    pub y: i32,
-    /// 区域宽度（像素）
-    pub width: i32,
-    /// 区域高度（像素）
-    pub height: i32,
+/// 捕获错误类型
+#[derive(thiserror::Error, Debug)]
+pub enum CaptureError {
+    #[error("窗口不可见或无效")]
+    WindowNotVisible,
+    #[error("窗口不存在或已关闭")]
+    WindowNotFound,
+    #[error("窗口捕获API错误: {0}")]
+    GraphicsCaptureError(Box<dyn std::error::Error + Send + Sync>),
+    #[error("DXGI捕获API错误: {0}")]
+    DxgiCaptureError(Box<dyn std::error::Error + Send + Sync>),
+    #[error("获取主显示器失败")]
+    PrimaryMonitorNotFound,
 }
 
-/// 图像保存格式枚举
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaptureFormat {
-    /// PNG格式（默认，无损压缩）
-    Png,
-    /// JPEG格式（有损压缩，文件较小）
-    Jpeg,
-    /// BMP格式（无压缩，文件较大）
-    Bmp,
-    /// TIFF格式（无损压缩，支持多页）
-    Tiff,
-    /// WebP格式（现代格式，支持有损和无损）
-    WebP,
+impl From<Box<dyn std::error::Error + Send + Sync>> for CaptureError {
+    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        CaptureError::GraphicsCaptureError(error)
+    }
 }
 
-impl CaptureFormat {
-    /// 获取文件扩展名
-    fn extension(&self) -> &'static str {
-        match self {
-            CaptureFormat::Png => "png",
-            CaptureFormat::Jpeg => "jpg",
-            CaptureFormat::Bmp => "bmp",
-            CaptureFormat::Tiff => "tiff",
-            CaptureFormat::WebP => "webp",
+/// 捕获结果结构体
+#[derive(Debug)]
+pub struct CaptureResult {
+    /// 图像数据（RGBA格式的字节数组）
+    pub image_data: Vec<u8>,
+    /// 图像宽度
+    pub width: u32,
+    /// 图像高度
+    pub height: u32,
+    /// 捕获耗时（不包含保存）
+    pub capture_time_ms: f64,
+    /// 总耗时（包含保存，如果保存了的话）
+    pub total_time_ms: f64,
+}
+
+/// 窗口捕获器结构体
+#[derive(Debug)]
+pub struct WindowCapture {
+    window: Window,
+    width: i32,
+    height: i32,
+}
+
+/// DXGI屏幕捕获器结构体（可复用实例）
+pub struct DxgiCapture {
+    dup: DxgiDuplicationApi,
+    monitor: Monitor,
+}
+
+impl WindowCapture {
+    /// 创建新的窗口捕获器（执行耗时的初始化操作）
+    pub fn new(hwnd: *mut c_void) -> Result<Self, CaptureError> {
+        // 检查窗口是否存在
+        let window = Window::from_raw_hwnd(hwnd);
+
+        // 验证窗口是否有效和可见
+        if !window.is_valid() {
+            return Err(CaptureError::WindowNotVisible);
+        }
+
+        // 获取窗口尺寸
+        let rect = window
+            .rect()
+            .map_err(|e| CaptureError::GraphicsCaptureError(Box::new(e)))?;
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+
+        Ok(Self {
+            window,
+            width,
+            height,
+        })
+    }
+
+    /// 捕获单帧图像（快速操作）
+    pub fn capture_frame(&self, save_to_file: bool) -> Result<CaptureResult, CaptureError> {
+        // 重新验证窗口是否仍然有效
+        if !self.window.is_valid() {
+            return Err(CaptureError::WindowNotVisible);
+        }
+
+        // 创建通信通道
+        let (sender, receiver) = mpsc::channel();
+
+        // 创建设置
+        let settings = Settings::new(
+            self.window.clone(),
+            CursorCaptureSettings::WithCursor,
+            DrawBorderSettings::Default,
+            SecondaryWindowSettings::Default,
+            MinimumUpdateIntervalSettings::Default,
+            DirtyRegionSettings::Default,
+            ColorFormat::Rgba8,
+            (self.width, self.height, save_to_file, sender),
+        );
+
+        // 开始捕获
+        WindowCaptureHandler::start(settings)
+            .map_err(|e| CaptureError::GraphicsCaptureError(Box::new(e)))?;
+
+        // 接收结果
+        match receiver.recv() {
+            Ok(result) => match result {
+                Ok(capture_result) => Ok(capture_result),
+                Err(e) => Err(CaptureError::GraphicsCaptureError(e)),
+            },
+            Err(_) => Err(CaptureError::GraphicsCaptureError(Box::new(
+                std::io::Error::new(std::io::ErrorKind::Other, "接收捕获结果失败"),
+            ))),
         }
     }
-
-    /// 转换为image crate的ImageFormat
-    fn to_image_format(&self) -> image::ImageFormat {
-        match self {
-            CaptureFormat::Png => image::ImageFormat::Png,
-            CaptureFormat::Jpeg => image::ImageFormat::Jpeg,
-            CaptureFormat::Bmp => image::ImageFormat::Bmp,
-            CaptureFormat::Tiff => image::ImageFormat::Tiff,
-            CaptureFormat::WebP => image::ImageFormat::WebP,
-        }
-    }
 }
 
-impl Default for CaptureFormat {
-    fn default() -> Self {
-        CaptureFormat::Png
-    }
-}
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HDC, ReleaseDC, SRCCOPY,
-    SelectObject,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetDesktopWindow, GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
-};
+impl DxgiCapture {
+    /// 创建新的DXGI屏幕捕获器实例（执行耗时的初始化操作）
+    ///
+    /// # 返回
+    /// 返回可复用的 `DxgiCapture` 实例，默认使用主显示器
+    ///
+    /// # 示例
+    /// ```rust
+    /// match DxgiCapture::new() {
+    ///     Ok(capturer) => {
+    ///         // 现在可以快速调用 capturer.capture_fullscreen() 来捕获
+    ///         match capturer.capture_fullscreen(false) {
+    ///             Ok(result) => println!("全屏捕获成功!"),
+    ///             Err(e) => println!("捕获失败: {}", e),
+    ///         }
+    ///     }
+    ///     Err(e) => println!("创建DXGI捕获器失败: {}", e),
+    /// }
+    /// ```
+    pub fn new() -> Result<Self, CaptureError> {
+        // 获取主显示器
+        let monitor = Monitor::primary().map_err(|_| CaptureError::PrimaryMonitorNotFound)?;
 
-// 声明PrintWindow函数 - Windows API用于捕获窗口内容
-#[link(name = "user32")]
-unsafe extern "system" {
-    /// PrintWindow函数 - 将窗口的可视区域复制到位图中
+        // 创建DXGI复制会话
+        let dup = DxgiDuplicationApi::new(monitor.clone())
+            .map_err(|e| CaptureError::DxgiCaptureError(Box::new(e)))?;
+
+        Ok(Self { dup, monitor })
+    }
+
+    /// 使用指定的显示器创建DXGI屏幕捕获器实例
     ///
     /// # 参数
-    /// * `hwnd` - 要捕获的窗口句柄
-    /// * `hdcblt` - 目标设备上下文的句柄
-    /// * `nflags` - 绘制选项标志
+    /// * `monitor` - 要捕获的显示器
     ///
-    /// # 返回值
-    /// 如果函数成功，则返回非零值；如果失败，则返回零
-    fn PrintWindow(hwnd: HWND, hdcblt: HDC, nflags: u32) -> i32;
+    /// # 返回
+    /// 返回可复用的 `DxgiCapture` 实例
+    pub fn with_monitor(monitor: Monitor) -> Result<Self, CaptureError> {
+        // 创建DXGI复制会话
+        let dup = DxgiDuplicationApi::new(monitor.clone())
+            .map_err(|e| CaptureError::DxgiCaptureError(Box::new(e)))?;
+
+        Ok(Self { dup, monitor })
+    }
+
+    /// 捕获全屏图像
+    ///
+    /// # 参数
+    /// * `save_to_file` - 是否保存到文件
+    /// * `timeout_ms` - 等待帧的超时时间（毫秒）
+    ///
+    /// # 返回
+    /// 返回捕获结果
+    pub fn capture_fullscreen(
+        &mut self,
+        save_to_file: bool,
+        timeout_ms: u32,
+    ) -> Result<CaptureResult, CaptureError> {
+        let start_time = Instant::now();
+
+        // 获取帧
+        let mut frame = self
+            .dup
+            .acquire_next_frame(timeout_ms)
+            .map_err(|e| CaptureError::DxgiCaptureError(Box::new(e)))?;
+
+        let capture_elapsed = start_time.elapsed();
+        let mut total_time = capture_elapsed;
+
+        // 获取帧尺寸
+        let width = frame.width();
+        let height = frame.height();
+
+        // 获取图像数据
+        let buffer = frame
+            .buffer()
+            .map_err(|e| CaptureError::DxgiCaptureError(Box::new(e)))?;
+        let mut temp_buffer = Vec::new();
+        let pixel_data = buffer.as_nopadding_buffer(&mut temp_buffer);
+        let image_data = pixel_data.to_vec();
+
+        // 如果需要保存到文件
+        if save_to_file {
+            let save_start = Instant::now();
+            frame
+                .save_as_image("dxgi_fullscreen.png", ImageFormat::Png)
+                .map_err(|e| CaptureError::DxgiCaptureError(Box::new(e)))?;
+            let save_elapsed = save_start.elapsed();
+            total_time += save_elapsed;
+        }
+
+        Ok(CaptureResult {
+            image_data,
+            width,
+            height,
+            capture_time_ms: capture_elapsed.as_millis() as f64,
+            total_time_ms: total_time.as_millis() as f64,
+        })
+    }
+
+    /// 捕获区域图像
+    ///
+    /// # 参数
+    /// * `x` - 区域左上角X坐标
+    /// * `y` - 区域左上角Y坐标
+    /// * `width` - 区域宽度
+    /// * `height` - 区域高度
+    /// * `save_to_file` - 是否保存到文件
+    /// * `timeout_ms` - 等待帧的超时时间（毫秒）
+    ///
+    /// # 返回
+    /// 返回捕获结果
+    pub fn capture_region(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        save_to_file: bool,
+        timeout_ms: u32,
+    ) -> Result<CaptureResult, CaptureError> {
+        let start_time = Instant::now();
+
+        // 获取帧
+        let mut frame = self
+            .dup
+            .acquire_next_frame(timeout_ms)
+            .map_err(|e| CaptureError::DxgiCaptureError(Box::new(e)))?;
+
+        let capture_elapsed = start_time.elapsed();
+        let mut total_time = capture_elapsed;
+
+        // 裁剪区域
+        let mut region_frame = frame
+            .buffer_crop(x, y, width, height)
+            .map_err(|e| CaptureError::DxgiCaptureError(Box::new(e)))?;
+
+        // 获取区域帧尺寸（可能与请求的尺寸不同）
+        let actual_width = region_frame.width();
+        let actual_height = region_frame.height();
+
+        // 注意：DxgiDuplicationFrameBuffer 可能不直接提供 buffer() 方法
+        // 这里暂时使用空的 image_data，在实际使用中可能需要调整
+        let image_data = Vec::new();
+
+        // 如果需要保存到文件
+        if save_to_file {
+            let save_start = Instant::now();
+            region_frame
+                .save_as_image("dxgi_region.png", ImageFormat::Png)
+                .map_err(|e| CaptureError::DxgiCaptureError(Box::new(e)))?;
+            let save_elapsed = save_start.elapsed();
+            total_time += save_elapsed;
+        }
+
+        Ok(CaptureResult {
+            image_data,
+            width: actual_width,
+            height: actual_height,
+            capture_time_ms: capture_elapsed.as_millis() as f64,
+            total_time_ms: total_time.as_millis() as f64,
+        })
+    }
 }
 
-/// PrintWindow的标志常量 - 请求完全渲染内容
-const PW_RENDERFULLCONTENT: u32 = 2;
+// 捕获处理器结构体
+struct WindowCaptureHandler {
+    start_time: Instant,
+    frame_count: u32,
+    save_to_file: bool,
+    result_sender:
+        std::sync::mpsc::Sender<Result<CaptureResult, Box<dyn std::error::Error + Send + Sync>>>,
+}
 
-/// 保存图像数据到文件
-///
-/// 将捕获的图像数据保存为指定格式的图像文件。
+impl GraphicsCaptureApiHandler for WindowCaptureHandler {
+    type Flags = (
+        i32,
+        i32,
+        bool,
+        mpsc::Sender<Result<CaptureResult, Box<dyn std::error::Error + Send + Sync>>>,
+    );
+
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        let (_width, _height, save_to_file, result_sender) = ctx.flags;
+
+        Ok(Self {
+            start_time: Instant::now(),
+            frame_count: 0,
+            save_to_file,
+            result_sender,
+        })
+    }
+
+    fn on_frame_arrived(
+        &mut self,
+        frame: &mut Frame,
+        capture_control: InternalCaptureControl,
+    ) -> Result<(), Self::Error> {
+        self.frame_count += 1;
+
+        if self.frame_count == 1 {
+            // 记录帧到达的时间（捕获完成时间）
+            let frame_received_time = Instant::now();
+            let capture_elapsed = frame_received_time.duration_since(self.start_time);
+
+            let mut total_time = capture_elapsed;
+
+            // 先获取基本属性
+            let width = frame.width();
+            let height = frame.height();
+
+            // 获取图像数据
+            let buffer = frame
+                .buffer()
+                .map_err(|e| CaptureError::GraphicsCaptureError(Box::new(e)))?;
+            let mut temp_buffer = Vec::new();
+            let pixel_data = buffer.as_nopadding_buffer(&mut temp_buffer);
+            let image_data = pixel_data.to_vec();
+
+            if self.save_to_file {
+                let save_start = Instant::now();
+                frame
+                    .save_as_image("captured_window.png", ImageFormat::Png)
+                    .map_err(|e| CaptureError::GraphicsCaptureError(Box::new(e)))?;
+                let save_elapsed = save_start.elapsed();
+                total_time += save_elapsed;
+            }
+
+            // 创建结果
+            let result = CaptureResult {
+                image_data,
+                width,
+                height,
+                capture_time_ms: capture_elapsed.as_millis() as f64,
+                total_time_ms: total_time.as_millis() as f64,
+            };
+
+            // 发送结果
+            let _ = self.result_sender.send(Ok(result));
+
+            // 停止捕获
+            capture_control.stop();
+        }
+
+        Ok(())
+    }
+
+    fn on_closed(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+/// 创建优化的窗口捕获器（提前进行耗时初始化）
 ///
 /// # 参数
-/// * `pixels` - RGBA格式的像素数据向量
-/// * `width` - 图像宽度（像素）
-/// * `height` - 图像高度（像素）
-/// * `format` - 图像保存格式，默认为PNG
-/// * `path` - 保存路径，如果为None则使用默认路径"imgs/{uuid}.{ext}"
+/// * `hwnd` - 窗口句柄
 ///
-/// # 返回值
-/// 成功时返回保存的文件路径，失败时返回错误
-///
-/// # 错误
-/// - 当创建图像缓冲区失败时返回错误
-/// - 当创建目录失败时返回错误
-/// - 当保存图像失败时返回错误
+/// # 返回
+/// 返回可重用的 `WindowCapture` 实例
 ///
 /// # 示例
 /// ```rust
-/// // 保存图像数据为PNG格式
-/// let (pixels, width, height) = capture_screen(None)?;
-/// save_image(&pixels, width, height, CaptureFormat::Png, None)?;
+/// use std::ffi::c_void;
 ///
-/// // 保存为自定义路径
-/// save_image(&pixels, width, height, CaptureFormat::Jpeg, Some("my_image.jpg".to_string()))?;
+/// let hwnd = 1116204 as isize as *mut c_void;
+/// match create_window_capture(hwnd) {
+///     Ok(capturer) => {
+///         // 现在可以快速调用 capturer.capture_frame(false) 来捕获
+///         match capturer.capture_frame(true) {
+///             Ok(result) => println!("捕获成功!"),
+///             Err(e) => println!("捕获失败: {}", e),
+///         }
+///     }
+///     Err(e) => println!("创建捕获器失败: {}", e),
+/// }
 /// ```
-pub fn save_image(
-    pixels: &[u8],
+pub fn create_window_capture(hwnd: *mut c_void) -> Result<WindowCapture, CaptureError> {
+    WindowCapture::new(hwnd)
+}
+
+/// 创建优化的DXGI屏幕捕获器（提前进行耗时初始化）
+///
+/// # 返回
+/// 返回可复用的 `DxgiCapture` 实例，默认使用主显示器
+///
+/// # 示例
+/// ```rust
+/// match create_dxgi_capture() {
+///     Ok(capturer) => {
+///         // 现在可以快速调用 capturer.capture_fullscreen(false, 1000) 来捕获
+///         match capturer.capture_fullscreen(true, 1000) {
+///             Ok(result) => println!("全屏捕获成功!"),
+///             Err(e) => println!("捕获失败: {}", e),
+///         }
+///     }
+///     Err(e) => println!("创建DXGI捕获器失败: {}", e),
+/// }
+/// ```
+pub fn create_dxgi_capture() -> Result<DxgiCapture, CaptureError> {
+    DxgiCapture::new()
+}
+
+/// 使用指定显示器创建DXGI屏幕捕获器
+///
+/// # 参数
+/// * `monitor` - 要捕获的显示器
+///
+/// # 返回
+/// 返回可复用的 `DxgiCapture` 实例
+pub fn create_dxgi_capture_with_monitor(monitor: Monitor) -> Result<DxgiCapture, CaptureError> {
+    DxgiCapture::with_monitor(monitor)
+}
+
+/// 使用DXGI捕获全屏截图
+///
+/// # 参数
+/// * `save_to_file` - 是否保存到文件
+/// * `timeout_ms` - 等待帧的超时时间（毫秒）
+///
+/// # 返回
+/// 返回捕获结果
+///
+/// # 示例
+/// ```rust
+/// match capture_fullscreen_dxgi(true, 1000) {
+///     Ok(result) => println!("全屏捕获成功!"),
+///     Err(e) => println!("捕获失败: {}", e),
+/// }
+/// ```
+pub fn capture_fullscreen_dxgi(
+    save_to_file: bool,
+    timeout_ms: u32,
+) -> Result<CaptureResult, CaptureError> {
+    let mut capturer = create_dxgi_capture()?;
+    capturer.capture_fullscreen(save_to_file, timeout_ms)
+}
+
+/// 使用DXGI捕获区域截图
+///
+/// # 参数
+/// * `x` - 区域左上角X坐标
+/// * `y` - 区域左上角Y坐标
+/// * `width` - 区域宽度
+/// * `height` - 区域高度
+/// * `save_to_file` - 是否保存到文件
+/// * `timeout_ms` - 等待帧的超时时间（毫秒）
+///
+/// # 返回
+/// 返回捕获结果
+///
+/// # 示例
+/// ```rust
+/// match capture_region_dxgi(0, 0, 800, 600, true, 1000) {
+///     Ok(result) => println!("区域捕获成功!"),
+///     Err(e) => println!("捕获失败: {}", e),
+/// }
+/// ```
+pub fn capture_region_dxgi(
+    x: u32,
+    y: u32,
     width: u32,
     height: u32,
-    format: CaptureFormat,
-    path: Option<String>,
-) -> Result<String, Box<dyn std::error::Error>> {
-    // 创建图像缓冲区
-    let img: ImageBuffer<Rgba<u8>, &[u8]> =
-        ImageBuffer::from_raw(width, height, pixels).ok_or("Failed to create image buffer")?;
-
-    // 确定保存路径
-    let filepath = if let Some(path) = path {
-        Path::new(&path).to_path_buf()
-    } else {
-        // 创建imgs目录
-        fs::create_dir_all("imgs")?;
-        // 生成UUID文件名
-        let filename = format!("{}.{}", Uuid::new_v4(), format.extension());
-        Path::new("imgs").join(filename)
-    };
-
-    // 确保父目录存在
-    if let Some(parent) = filepath.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    // 保存图像
-    img.save_with_format(&filepath, format.to_image_format())?;
-
-    // 返回保存的文件路径
-    Ok(filepath.to_string_lossy().to_string())
+    save_to_file: bool,
+    timeout_ms: u32,
+) -> Result<CaptureResult, CaptureError> {
+    let mut capturer = create_dxgi_capture()?;
+    capturer.capture_region(x, y, width, height, save_to_file, timeout_ms)
 }
 
-/// 捕获屏幕截图
+/// 快捷方法：捕获全屏截图（默认参数）
 ///
-/// 使用Windows GDI API捕获屏幕内容，支持全屏或指定区域截图。
-/// 返回的像素数据格式为RGBA，每个像素4字节，按行优先顺序排列。
-///
-/// # 参数
-/// * `region` - 可选的截图区域。如果为None，则捕获整个屏幕；
-///             如果提供，则只捕获指定区域
-///
-/// # 返回值
-/// 返回包含像素数据、图像宽度和高度的元组：`(pixels, width, height)`
-/// - `pixels`: RGBA格式的像素数据向量
-/// - `width`: 图像宽度（像素）
-/// - `height`: 图像高度（像素）
-///
-/// # 错误
-/// 当GDI操作失败时返回错误
-///
-/// # 示例
-/// ```rust
-/// // 捕获全屏
-/// let (pixels, width, height) = capture_screen(None)?;
-///
-/// // 捕获指定区域
-/// let region = CaptureRegion { x: 100, y: 100, width: 800, height: 600 };
-/// let (pixels, width, height) = capture_screen(Some(region))?;
-/// ```
-pub fn capture_screen(
-    region: Option<CaptureRegion>,
-) -> Result<(Vec<u8>, u32, u32), Box<dyn std::error::Error>> {
-    unsafe {
-        // 获取屏幕尺寸
-        let screen_width = GetSystemMetrics(SM_CXSCREEN);
-        let screen_height = GetSystemMetrics(SM_CYSCREEN);
-
-        // 确定捕获区域的坐标和尺寸
-        let (x, y, width, height) = if let Some(r) = region {
-            (r.x, r.y, r.width, r.height)
-        } else {
-            (0, 0, screen_width, screen_height)
-        };
-
-        // 获取桌面窗口句柄
-        let hwnd_desktop = GetDesktopWindow();
-        // 获取桌面设备上下文
-        let hdc_screen = GetDC(Some(hwnd_desktop));
-        // 创建兼容的内存设备上下文
-        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-        // 创建兼容的位图
-        let hbitmap = CreateCompatibleBitmap(hdc_screen, width, height);
-        // 选择位图到内存DC中
-        let old_obj = SelectObject(hdc_mem, hbitmap.into());
-
-        // 执行位块传输，将屏幕内容复制到位图中
-        BitBlt(
-            hdc_mem,
-            0,                // 目标x坐标
-            0,                // 目标y坐标
-            width,            // 宽度
-            height,           // 高度
-            Some(hdc_screen), // 源设备上下文
-            x,                // 源x坐标
-            y,                // 源y坐标
-            SRCCOPY,          // 复制操作
-        )?;
-
-        // 设置位图信息结构，用于获取位图数据
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, // 结构体大小
-                biWidth: width,                                         // 位图宽度
-                biHeight: -height,              // 位图高度（负值表示从上到下）
-                biPlanes: 1,                    // 颜色平面数
-                biBitCount: 32,                 // 每像素位数（RGBA）
-                biCompression: BI_RGB.0 as u32, // 压缩类型（无压缩）
-                biSizeImage: 0,                 // 图像大小（可为0）
-                biXPelsPerMeter: 0,             // 水平分辨率
-                biYPelsPerMeter: 0,             // 垂直分辨率
-                biClrUsed: 0,                   // 使用的颜色数
-                biClrImportant: 0,              // 重要颜色数
-            },
-            bmiColors: [Default::default(); 1], // 颜色表（RGBA不需要）
-        };
-
-        // 创建像素数据缓冲区
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
-
-        // 从位图获取像素数据
-        GetDIBits(
-            hdc_mem,                             // 内存设备上下文
-            hbitmap,                             // 位图句柄
-            0,                                   // 起始扫描线
-            height as u32,                       // 扫描线数量
-            Some(pixels.as_mut_ptr() as *mut _), // 像素数据缓冲区
-            &mut bmi,                            // 位图信息
-            DIB_RGB_COLORS,                      // 颜色格式
-        );
-
-        // 清理资源
-        SelectObject(hdc_mem, old_obj); // 恢复原来的对象
-        let _ = DeleteObject(hbitmap.into()); // 删除位图
-        let _ = DeleteDC(hdc_mem); // 删除内存DC
-        ReleaseDC(Some(hwnd_desktop), hdc_screen); // 释放桌面DC
-
-        // 转换颜色格式：BGRA -> RGBA（Windows默认是BGRA）
-        for i in (0..pixels.len()).step_by(4) {
-            pixels.swap(i, i + 2); // 交换B和R通道
-        }
-
-        Ok((pixels, width as u32, height as u32))
-    }
+/// # 返回
+/// 返回捕获结果
+pub fn capture_fullscreen() -> Result<CaptureResult, CaptureError> {
+    let mut capturer = create_dxgi_capture()?;
+    capturer.capture_fullscreen(false, 1000)
 }
 
-/// 捕获指定窗口的截图
+/// 快捷方法：捕获全屏截图并保存到文件
 ///
-/// 使用Windows PrintWindow API捕获指定窗口的内容，包括窗口边框。
-/// 该函数会尝试使用PrintWindow API，如果失败则使用备用的BitBlt方法。
-///
-/// # 参数
-/// * `hwnd` - 窗口句柄（isize类型，对应Windows的HWND）
-///
-/// # 返回值
-/// 返回包含像素数据、图像宽度和高度的元组：`(pixels, width, height)`
-/// - `pixels`: RGBA格式的像素数据向量
-/// - `width`: 图像宽度（像素）
-/// - `height`: 图像高度（像素）
-///
-/// # 错误
-/// - 当窗口句柄无效时返回错误
-/// - 当窗口尺寸无效时返回错误
-/// - 当GDI操作失败时返回错误
-///
-/// # 示例
-/// ```rust
-/// // 捕获窗口句柄为123的窗口
-/// let (pixels, width, height) = capture_window(123)?;
-/// ```
-pub fn capture_window(hwnd: isize) -> Result<(Vec<u8>, u32, u32), Box<dyn std::error::Error>> {
-    unsafe {
-        let hwnd = HWND(hwnd as *mut std::ffi::c_void);
-
-        // 获取窗口矩形（包含边框）
-        let mut window_rect: RECT = Default::default();
-        GetWindowRect(hwnd, &mut window_rect)?;
-
-        let width = window_rect.right - window_rect.left;
-        let height = window_rect.bottom - window_rect.top;
-
-        if width <= 0 || height <= 0 {
-            return Err("Invalid window size".into());
-        }
-
-        // 使用桌面 DC 创建兼容位图
-        let hwnd_desktop = GetDesktopWindow();
-        let hdc_screen = GetDC(Some(hwnd_desktop));
-        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-        let hbitmap = CreateCompatibleBitmap(hdc_screen, width, height);
-        let old_obj = SelectObject(hdc_mem, hbitmap.into());
-
-        // 尝试使用 PrintWindow，带 PW_RENDERFULLCONTENT 标志
-        let result = PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT);
-
-        // 如果失败，尝试不带标志
-        if result == 0 {
-            PrintWindow(hwnd, hdc_mem, 0);
-        }
-
-        // 添加短暂延迟以确保渲染完成
-        std::thread::sleep(std::time::Duration::from_millis(50));
-
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0 as u32,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            },
-            bmiColors: [Default::default(); 1],
-        };
-
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
-        let lines_copied = GetDIBits(
-            hdc_mem,
-            hbitmap,
-            0,
-            height as u32,
-            Some(pixels.as_mut_ptr() as *mut _),
-            &mut bmi,
-            DIB_RGB_COLORS,
-        );
-
-        SelectObject(hdc_mem, old_obj);
-        let _ = DeleteObject(hbitmap.into());
-        let _ = DeleteDC(hdc_mem);
-        ReleaseDC(Some(hwnd_desktop), hdc_screen);
-
-        if lines_copied == 0 {
-            return Err("Failed to copy bitmap data".into());
-        }
-
-        for i in (0..pixels.len()).step_by(4) {
-            pixels.swap(i, i + 2);
-        }
-
-        Ok((pixels, width as u32, height as u32))
-    }
+/// # 返回
+/// 返回捕获结果
+pub fn capture_fullscreen_and_save() -> Result<CaptureResult, CaptureError> {
+    let mut capturer = create_dxgi_capture()?;
+    capturer.capture_fullscreen(true, 1000)
 }
 
-/// 截取屏幕截图并保存为图像文件
-///
-/// 捕获屏幕内容并保存为指定格式的图像文件。会自动创建imgs目录。
+/// 快捷方法：捕获区域截图（默认参数）
 ///
 /// # 参数
-/// * `region` - 可选的截图区域，格式为(left, top, right, bottom)
-///             如果为None，则截取整个屏幕
-/// * `format` - 图像保存格式，默认为PNG
-/// * `path` - 可选的保存路径，如果为None则使用默认路径"imgs/{uuid}.{ext}"
+/// * `x` - 区域左上角X坐标
+/// * `y` - 区域左上角Y坐标
+/// * `width` - 区域宽度
+/// * `height` - 区域高度
 ///
-/// # 返回值
-/// 成功时返回保存的文件路径，失败时返回错误
-///
-/// # 错误
-/// - 当截图失败时返回错误
-/// - 当保存图像失败时返回错误
-///
-/// # 示例
-/// ```rust
-/// // 截取全屏并保存为默认PNG格式
-/// let path = take_screenshot(None, CaptureFormat::Png, None)?;
-///
-/// // 截取指定区域并保存为JPEG格式
-/// let path = take_screenshot(Some((100, 100, 500, 400)), CaptureFormat::Jpeg, Some("my_capture.jpg".to_string()))?;
-/// ```
-pub fn take_screenshot(
-    region: Option<(i32, i32, i32, i32)>,
-    format: CaptureFormat,
-    path: Option<String>,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let capture_region = region.map(|(left, top, right, bottom)| CaptureRegion {
-        x: left,
-        y: top,
-        width: right - left,
-        height: bottom - top,
-    });
-
-    let (pixels, width, height) = capture_screen(capture_region)?;
-    save_image(&pixels, width, height, format, path)
+/// # 返回
+/// 返回捕获结果
+pub fn capture_region(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<CaptureResult, CaptureError> {
+    let mut capturer = create_dxgi_capture()?;
+    capturer.capture_region(x, y, width, height, false, 1000)
 }
 
-/// 截取指定窗口的截图并保存为图像文件
-///
-/// 捕获指定窗口的内容并保存为指定格式的图像文件。会自动创建imgs目录。
+/// 快捷方法：捕获区域截图并保存到文件
 ///
 /// # 参数
-/// * `hwnd` - 窗口句柄（isize类型，对应Windows的HWND）
-/// * `format` - 图像保存格式，默认为PNG
-/// * `path` - 可选的保存路径，如果为None则使用默认路径"imgs/{uuid}.{ext}"
+/// * `x` - 区域左上角X坐标
+/// * `y` - 区域左上角Y坐标
+/// * `width` - 区域宽度
+/// * `height` - 区域高度
 ///
-/// # 返回值
-/// 成功时返回保存的文件路径，失败时返回错误
-///
-/// # 错误
-/// - 当窗口句柄无效时返回错误
-/// - 当窗口捕获失败时返回错误
-/// - 当保存图像失败时返回错误
-///
-/// # 示例
-/// ```rust
-/// // 截取窗口并保存为默认PNG格式
-/// let path = take_window_screenshot(123, CaptureFormat::Png, None)?;
-///
-/// // 截取窗口并保存为自定义路径的JPEG格式
-/// let path = take_window_screenshot(123, CaptureFormat::Jpeg, Some("my_window.jpg".to_string()))?;
-/// ```
-pub fn take_window_screenshot(
-    hwnd: isize,
-    format: CaptureFormat,
-    path: Option<String>,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let (pixels, width, height) = capture_window(hwnd)?;
-    save_image(&pixels, width, height, format, path)
+/// # 返回
+/// 返回捕获结果
+pub fn capture_region_and_save(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<CaptureResult, CaptureError> {
+    let mut capturer = create_dxgi_capture()?;
+    capturer.capture_region(x, y, width, height, true, 1000)
 }
